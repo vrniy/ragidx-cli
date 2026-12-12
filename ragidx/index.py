@@ -17,6 +17,7 @@ STOPWORDS = frozenset(
 MIN_TERM_LEN = 2
 MAX_TERM_LEN = 40
 NOTE_SUFFIXES = {".md", ".txt"}
+SNIPPET_WIDTH = 96
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -119,3 +120,59 @@ def build_index(notes_dir: Path, db_path: Path) -> int:
     finally:
         conn.close()
     return len(documents)
+
+
+def make_snippet(body: str, terms: list[str]) -> str:
+    lowered = body.lower()
+    for term in terms:
+        position = lowered.find(term)
+        if position == -1:
+            continue
+        start = max(0, position - SNIPPET_WIDTH // 3)
+        end = min(len(body), start + SNIPPET_WIDTH)
+        fragment = body[start:end].replace("\n", " ").strip()
+        prefix = "..." if start else ""
+        suffix = "..." if end < len(body) else ""
+        return prefix + fragment + suffix
+    lines = body.strip().splitlines()
+    return lines[0][:SNIPPET_WIDTH] if lines else ""
+
+
+def search(db_path: Path, query: str, limit: int = 5) -> list[Hit]:
+    terms = tokenize(query)
+    if not terms or limit < 1:
+        return []
+    conn = connect(db_path)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        if not total:
+            return []
+        scores: dict[int, float] = {}
+        for term in set(terms):
+            rows = conn.execute(
+                "SELECT doc_id, tf FROM postings WHERE term = ?", (term,)
+            ).fetchall()
+            if not rows:
+                continue
+            idf = math.log((total + 1) / (len(rows) + 1)) + 1.0
+            for row in rows:
+                scores[row["doc_id"]] = scores.get(row["doc_id"], 0.0) + row["tf"] * idf
+        if not scores:
+            return []
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
+        hits = []
+        for doc_id, score in ranked:
+            row = conn.execute(
+                "SELECT path, title, body FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone()
+            hits.append(
+                Hit(
+                    path=row["path"],
+                    title=row["title"],
+                    score=round(score, 4),
+                    snippet=make_snippet(row["body"], terms),
+                )
+            )
+        return hits
+    finally:
+        conn.close()
